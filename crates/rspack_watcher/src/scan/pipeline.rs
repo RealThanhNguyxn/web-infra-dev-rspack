@@ -16,7 +16,7 @@ use super::{
 use crate::{
   ignored::IgnoredMatcher,
   link_resolver::{FileLink, strip_windows_verbatim},
-  paths::os_dir_path,
+  paths::{normalize_dir_path, os_dir_path},
   time::metadata_mtime,
 };
 
@@ -67,6 +67,7 @@ pub(crate) enum EntryStatOutcome {
     mtime: Option<SystemTime>,
     birthtime: SystemTime,
     file_link: Option<FileLink>,
+    dir_link_real_path: Option<InternedPath>,
   },
 }
 
@@ -206,6 +207,11 @@ pub(crate) async fn run_directory_scan(
       if let Some(link) = &mut entry.link_target {
         link.apply_ignored(&ignored).await;
       }
+      if let Some(dir_real) = &entry.dir_link_real_path
+        && ignored.is_ignored(dir_real.as_str()).await
+      {
+        entry.dir_link_real_path = None;
+      }
     }
   }
 
@@ -232,12 +238,20 @@ pub(crate) async fn stat_entry(
     .unwrap_or(EntryStatOutcome::Missing);
 
   if let EntryStatOutcome::Present {
-    file_link: Some(link),
+    file_link,
+    dir_link_real_path,
     ..
   } = &mut outcome
     && !ignored.is_none()
   {
-    link.apply_ignored(ignored).await;
+    if let Some(link) = file_link {
+      link.apply_ignored(ignored).await;
+    }
+    if let Some(dir_real) = dir_link_real_path
+      && ignored.is_ignored(dir_real.as_str()).await
+    {
+      *dir_link_real_path = None;
+    }
   }
 
   outcome
@@ -260,7 +274,7 @@ fn stat_single_entry(req: EntryStatRequest) -> EntryStatOutcome {
   let is_symlink = meta.file_type().is_symlink();
   let is_dir = meta.is_dir();
   let effective_dir = is_dir || (is_symlink && os_dir_path(&req.entry_path).is_dir());
-  let birthtime = if is_dir {
+  let mut birthtime = if is_dir {
     meta
       .created()
       .or_else(|_| meta.modified())
@@ -269,20 +283,28 @@ fn stat_single_entry(req: EntryStatRequest) -> EntryStatOutcome {
     UNIX_EPOCH
   };
 
-  let file_link = if req.resolve_context_file_link
+  let mut file_link = None;
+  let mut dir_link_real_path = None;
+  if req.resolve_context_file_link
     && is_symlink
     && let Some(dir_path) = req.dir_path.as_ref()
     && let Some(real_dir) = std::fs::canonicalize(os_dir_path(dir_path).as_ref())
       .ok()
       .map(|r| strip_windows_verbatim(r.assert_utf8()))
       .or_else(|| Some(dir_path.as_path().to_path_buf()))
-    && let Some(ContextLink::File(link)) =
-      resolve_context_link(&os_path, &req.entry_path, real_dir.as_path())
   {
-    Some(link)
-  } else {
-    None
-  };
+    match resolve_context_link(&os_path, &req.entry_path, real_dir.as_path()) {
+      Some(ContextLink::File(link)) => file_link = Some(link),
+      Some(ContextLink::Directory(target, target_meta)) => {
+        dir_link_real_path = Some(normalize_dir_path(&target));
+        birthtime = target_meta
+          .created()
+          .or_else(|_| target_meta.modified())
+          .unwrap_or(UNIX_EPOCH);
+      }
+      None => {}
+    }
+  }
 
   let mtime = if !req.follow_symlinks && !is_dir && is_symlink && req.is_watched_entry {
     std::fs::metadata(&*os_path)
@@ -300,5 +322,6 @@ fn stat_single_entry(req: EntryStatRequest) -> EntryStatOutcome {
     mtime,
     birthtime,
     file_link,
+    dir_link_real_path,
   }
 }
